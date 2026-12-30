@@ -14,7 +14,7 @@ from discord.ext import commands, tasks
 
 class ABUpdate(commands.Cog):
     API_URL_PREFIX = 'https://iotapi.abupdate.com'
-    DEVICE_TYPE = 'pad_phone'
+    DEVICE_TYPES = ('pad_phone', 'pad', 'phone', 'watch')
     MID = '33333333334'
 
     def __init__(self, bot):
@@ -57,7 +57,7 @@ class ABUpdate(commands.Cog):
             value = self.redis.hget('abupdate-fetch:tracked', device)
             if not value:
                 return
-            value = json.loads(value)
+            value = self._load(value)
             seen = {value['version']}
 
             # Updates are served one at a time, follow them to the newest one
@@ -95,9 +95,9 @@ class ABUpdate(commands.Cog):
         return hmac.new(key.encode(), message.encode(), hashlib.md5).hexdigest()
 
     @classmethod
-    def _get_product(cls, oem, device, platform):
+    def _get_product(cls, oem, device, platform, device_type):
         sign = hashlib.md5(
-            f'{device}{cls.DEVICE_TYPE}{oem}{platform}'.encode()
+            f'{device}{device_type}{oem}{platform}'.encode()
         ).hexdigest()
         sign = hashlib.md5(sign.encode()).hexdigest()
 
@@ -107,7 +107,7 @@ class ABUpdate(commands.Cog):
                 'oem': oem,
                 'models': device,
                 'platform': platform,
-                'deviceType': cls.DEVICE_TYPE,
+                'deviceType': device_type,
                 'timestamp': int(time.time()),
                 'sign': sign,
             },
@@ -120,9 +120,23 @@ class ABUpdate(commands.Cog):
         return data[: -data[-1]].decode().split('_')
 
     @classmethod
+    def _find_type(cls, oem, device, platform, device_type=None):
+        # Only the type that the device was registered with is accepted
+        for x in [device_type] if device_type else cls.DEVICE_TYPES:
+            try:
+                cls._get_product(oem, device, platform, x)
+                return x
+            except ValueError:
+                continue
+
+        raise ValueError(
+            'Device not found, check ro.fota.{oem,device,platform,type}'
+        )
+
+    @classmethod
     def _get_update(cls, device, value):
         product_id, product_secret = cls._get_product(
-            value['oem'], device, value['platform']
+            value['oem'], device, value['platform'], value['type']
         )
 
         # Updates are served for the version sent during registration
@@ -134,7 +148,7 @@ class ABUpdate(commands.Cog):
                 'oem': value['oem'],
                 'models': device,
                 'platform': value['platform'],
-                'deviceType': cls.DEVICE_TYPE,
+                'deviceType': value['type'],
                 'sdkversion': '2.1.8',
                 'appversion': '1.0.0-20250526_142315',
                 'version': value['version'],
@@ -201,11 +215,16 @@ class ABUpdate(commands.Cog):
             embed.add_field(name='URL', value=url[:1024], inline=False)
         return embed
 
+    @staticmethod
+    def _load(value):
+        # Entries added before types were stored are all pad_phone
+        return {'type': 'pad_phone', **json.loads(value)}
+
     def _tracked(self):
         tracked = {}
 
         for key, value in self.redis.hscan_iter('abupdate-fetch:tracked'):
-            tracked[key.decode()] = json.loads(value)
+            tracked[key.decode()] = self._load(value)
 
         return tracked
 
@@ -214,19 +233,33 @@ class ABUpdate(commands.Cog):
     async def abupdate(self, ctx):
         pass
 
-    @abupdate.command(help='e.g. !abupdate track AYN Odin3 SM8750 1.0.0.107')
+    @abupdate.command(
+        help='e.g. !abupdate track AYN Odin3 SM8750 1.0.0.107\n\n'
+        'The type is guessed unless specified.'
+    )
     @commands.has_role('Maintainer')
-    async def track(self, ctx, oem, device, platform, version):
+    async def track(
+        self, ctx, oem, device, platform, version, device_type=None
+    ):
         if not self._get_channel():
             raise ValueError('abupdate.channel is not configured')
 
         # Raises if the device doesn't exist
-        await asyncio.to_thread(self._get_product, oem, device, platform)
+        device_type = await asyncio.to_thread(
+            self._find_type, oem, device, platform, device_type
+        )
 
         self.redis.hset(
             'abupdate-fetch:tracked',
             device,
-            json.dumps({'oem': oem, 'platform': platform, 'version': version}),
+            json.dumps(
+                {
+                    'oem': oem,
+                    'platform': platform,
+                    'type': device_type,
+                    'version': version,
+                }
+            ),
         )
         await ctx.message.add_reaction('👍')
         await self._check_device(device)
@@ -246,7 +279,7 @@ class ABUpdate(commands.Cog):
         for device, value in self._tracked().items():
             response.append(
                 f'{value["oem"]} {device} {value["platform"]} '
-                f'{value["version"]}'
+                f'{value["type"]} {value["version"]}'
             )
 
         await ctx.reply(
