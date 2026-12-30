@@ -14,7 +14,7 @@ from discord.ext import commands, tasks
 
 class ABUpdate(commands.Cog):
     API_URL_PREFIX = 'https://iotapi.abupdate.com'
-    DEVICE_TYPES = ('pad_phone', 'pad', 'phone', 'watch')
+    DEVICE_TYPES = ('pad_phone', 'pad', 'phone')
     MID = '33333333334'
 
     def __init__(self, bot):
